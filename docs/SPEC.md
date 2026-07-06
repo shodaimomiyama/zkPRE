@@ -3,7 +3,7 @@
 Version: 0.1.0 (draft)
 Status: Canonical specification for the reference implementation. The ERC draft in `ercs/` is generated from this document; on conflict, this document governs until the ERC is finalized.
 
-The key words "MUST", "MUST NOT", "SHOULD", "MAY" are to be interpreted as described in RFC 2119.
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in RFC 2119 and RFC 8174 when, and only when, they appear in all capitals.
 
 ---
 
@@ -57,7 +57,8 @@ interface IEncryptionKeyRegistry {
 
 Rules:
 
-- R-KEY-1: A subject MUST only be able to set or clear its own binding (`msg.sender`).
+- R-KEY-1: A subject MUST only be able to set or clear its own binding (`msg.sender`). Implementations MUST NOT expose an administrative override.
+- R-KEY-0: Every conforming deployment MUST expose an `IEncryptionKeyRegistry`.
 - R-KEY-2: `setEncryptionKey` MUST revert on empty `publicKey`.
 - R-KEY-3: Re-binding MUST overwrite the previous key and emit `EncryptionKeySet`.
 - R-KEY-4: Grantors SHOULD treat a re-bound key as a new identity: envelopes wrapped to a superseded key remain decryptable by whoever held that key.
@@ -152,7 +153,7 @@ interface ICapabilityManager {
     function isValid(bytes32 capabilityId, address subject) external view returns (bool);
     function isEligible(bytes32 capabilityId, address subject, bytes calldata evidence) external view returns (bool);
     function isClaimed(bytes32 capabilityId, address subject) external view returns (bool);
-    function isNullifierConsumed(bytes32 nullifier) external view returns (bool);
+    function isNullifierConsumed(address policy, bytes32 nullifier) external view returns (bool);
     function getCapability(bytes32 capabilityId) external view returns (Capability memory);
 }
 ```
@@ -171,7 +172,7 @@ interface ICapabilityManager {
 - R-CAP-5: A subject MUST NOT be able to claim the same capability twice; the manager records `(capabilityId, subject)` claims.
 - R-CAP-6: `claim` MUST emit `CapabilityClaimed` — this event is the trigger for off-chain fulfillment.
 - R-CAP-7: `msg.sender` is the claimant; contract accounts (ERC-1271) participate natively since eligibility evidence is policy-defined.
-- R-CAP-8: If the policy advertises `IEvidenceNullifier` and extracts a non-zero nullifier, the manager MUST revert if it was already consumed, and otherwise mark it consumed and emit `NullifierConsumed`.
+- R-CAP-8: If the policy advertises `IEvidenceNullifier` and extracts a non-zero nullifier, the manager MUST revert if it was already consumed, and otherwise mark it consumed and emit `NullifierConsumed`. Consumption MUST be scoped to the policy — the stored key is `keccak256(abi.encode(policy, nullifier))` — so that no policy can consume (and thereby burn) nullifiers in another policy's namespace. Uniqueness across capabilities *within* one policy is intentional; policies needing per-capability uniqueness derive the nullifier from `capabilityId`.
 
 **Fulfill**
 
@@ -191,7 +192,7 @@ interface ICapabilityManager {
 
 - R-CAP-17: Only the capability's issuer can revoke it.
 - R-CAP-18: Revocation MUST propagate to all descendants. Implementations SHOULD use lazy evaluation (validity checks walk the parent chain) rather than eager traversal, bounding gas at O(1) for revoke and O(depth) for checks.
-- R-CAP-19: Revocation is idempotent-safe: revoking an already-revoked capability MUST revert or no-op consistently (reference implementation: revert).
+- R-CAP-19: Revoking an already-revoked capability MUST revert.
 
 **Validity**
 
@@ -211,3 +212,5 @@ interface ICapabilityManager {
 4. **Revocation race**: a claim that lands before `revoke` is still fulfillable at the grantor's discretion; grantors SHOULD re-check `isValid` before fulfilling (the manager enforces chain validity in `fulfill`, R-CAP-9).
 5. **Privacy**: core claims are transparent (claimant address visible). The `IEvidenceNullifier` hook is the designated path to subject-hiding claims; the core standard deliberately does not overpromise privacy.
 6. **Griefing via salt squatting**: capabilityId derivation includes `issuer`, so ids cannot be front-run by third parties.
+7. **Nullifier namespace isolation**: nullifier consumption is keyed by `(policy, nullifier)` (R-CAP-8). Without this scoping, a hostile policy could pre-consume predictable nullifier values (e.g. `keccak256(subject)`) and permanently lock honest subjects out of unrelated capabilities.
+8. **Delegation depth and gas**: validity checks walk the ancestor chain and are O(depth); depth is bounded by the root's `maxDelegationDepth` because it strictly decreases. Issuers SHOULD keep `maxDelegationDepth` small (single digits); an over-deep subtree only harms the party that built it, since chains walk upward only.

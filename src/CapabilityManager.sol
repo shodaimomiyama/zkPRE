@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: CC0-1.0
 pragma solidity ^0.8.24;
 
 import {ERC165} from "@openzeppelin/contracts/utils/introspection/ERC165.sol";
@@ -98,8 +98,11 @@ contract CapabilityManager is ERC165, ICapabilityManager {
             if (cap.policy.supportsInterface(type(IEvidenceNullifier).interfaceId)) {
                 bytes32 nullifier = IEvidenceNullifier(cap.policy).extractNullifier(capabilityId, evidence);
                 if (nullifier != bytes32(0)) {
-                    if (_consumedNullifiers[nullifier]) revert NullifierAlreadyConsumed(nullifier);
-                    _consumedNullifiers[nullifier] = true;
+                    // Scoped to the policy so a hostile policy cannot pre-consume
+                    // nullifiers in an honest policy's namespace.
+                    bytes32 nullifierKey = keccak256(abi.encode(cap.policy, nullifier));
+                    if (_consumedNullifiers[nullifierKey]) revert NullifierAlreadyConsumed(nullifier);
+                    _consumedNullifiers[nullifierKey] = true;
                     emit NullifierConsumed(nullifier, capabilityId, msg.sender);
                 }
             }
@@ -159,8 +162,8 @@ contract CapabilityManager is ERC165, ICapabilityManager {
     }
 
     /// @inheritdoc ICapabilityManager
-    function isNullifierConsumed(bytes32 nullifier) external view returns (bool) {
-        return _consumedNullifiers[nullifier];
+    function isNullifierConsumed(address policy, bytes32 nullifier) external view returns (bool) {
+        return _consumedNullifiers[keccak256(abi.encode(policy, nullifier))];
     }
 
     /// @inheritdoc ICapabilityManager

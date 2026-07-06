@@ -85,7 +85,11 @@ interface ICapabilityManager {
 
     function isClaimed(bytes32 capabilityId, address subject) external view returns (bool);
 
-    function isNullifierConsumed(bytes32 nullifier) external view returns (bool);
+    /// @notice True iff `nullifier` has been consumed within `policy`'s namespace.
+    /// @dev Nullifiers are scoped per policy: consumption records the key
+    ///      keccak256(abi.encode(policy, nullifier)), so no policy can exhaust
+    ///      another policy's nullifier space.
+    function isNullifierConsumed(address policy, bytes32 nullifier) external view returns (bool);
 
     function getCapability(bytes32 capabilityId) external view returns (Capability memory);
 }

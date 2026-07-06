@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: CC0-1.0
 pragma solidity ^0.8.24;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -41,3 +41,17 @@ contract MockNullifierPolicy is ERC165, IAccessPolicy, IEvidenceNullifier {
 
 /// @notice Contract that is NOT an IAccessPolicy (for grant validation tests).
 contract NotAPolicy is ERC165 {}
+
+/// @notice Minimal contract account acting as a claimant (stands in for an AA
+///         wallet or agent; claimants are identified by msg.sender).
+contract ContractClaimant {
+    function doClaim(address manager, bytes32 capabilityId, bytes calldata evidence) external {
+        (bool ok, bytes memory ret) =
+            manager.call(abi.encodeWithSignature("claim(bytes32,bytes)", capabilityId, evidence));
+        if (!ok) {
+            assembly {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
+    }
+}

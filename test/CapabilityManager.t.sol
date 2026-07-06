@@ -1,11 +1,11 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: CC0-1.0
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
 import {CapabilityManager} from "../src/CapabilityManager.sol";
 import {ICapabilityManager, Capability} from "../src/interfaces/ICapabilityManager.sol";
 import {ERC20HoldingPolicy} from "../src/policies/ERC20HoldingPolicy.sol";
-import {MockERC20, MockNullifierPolicy, NotAPolicy} from "./mocks/Mocks.sol";
+import {ContractClaimant, MockERC20, MockNullifierPolicy, NotAPolicy} from "./mocks/Mocks.sol";
 
 contract CapabilityManagerTest is Test {
     CapabilityManager internal manager;
@@ -55,9 +55,9 @@ contract CapabilityManagerTest is Test {
     }
 
     function test_Grant_RevertDuplicateSalt() public {
-        _grantToRecipient(alice, 0, 0);
+        bytes32 id = _grantToRecipient(alice, 0, 0);
         vm.prank(grantor);
-        vm.expectRevert();
+        vm.expectRevert(abi.encodeWithSelector(CapabilityManager.CapabilityExists.selector, id));
         manager.grant(RESOURCE, address(0), alice, "", 0, 0, bytes32(uint256(1)));
     }
 
@@ -137,6 +137,30 @@ contract CapabilityManagerTest is Test {
         manager.claim(bytes32(uint256(42)), "");
     }
 
+    function test_Claim_RevertRevokedAncestor() public {
+        vm.prank(grantor);
+        bytes32 parent = manager.grant(RESOURCE, address(0), alice, "", 0, 2, 0);
+        vm.startPrank(alice);
+        manager.claim(parent, "");
+        bytes32 child = manager.delegate(parent, address(0), bob, "", 0, 1, 0);
+        vm.stopPrank();
+
+        vm.prank(grantor);
+        manager.revoke(parent);
+
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(CapabilityManager.CapabilityNotAlive.selector, child));
+        manager.claim(child, "");
+    }
+
+    function test_Claim_ContractAccountClaimant() public {
+        ContractClaimant wallet = new ContractClaimant();
+        vm.prank(grantor);
+        bytes32 id = manager.grant(RESOURCE, address(0), address(wallet), "", 0, 0, 0);
+        wallet.doClaim(address(manager), id, "");
+        assertTrue(manager.isValid(id, address(wallet)));
+    }
+
     // -------------------------------------------------------------- nullifier
 
     function test_Claim_ConsumesNullifier() public {
@@ -145,8 +169,10 @@ contract CapabilityManagerTest is Test {
         bytes32 nullifier = keccak256("one-time-secret");
 
         vm.prank(alice);
+        vm.expectEmit(true, true, true, false);
+        emit ICapabilityManager.NullifierConsumed(nullifier, id, alice);
         manager.claim(id, abi.encode(nullifier));
-        assertTrue(manager.isNullifierConsumed(nullifier));
+        assertTrue(manager.isNullifierConsumed(address(nullifierPolicy), nullifier));
 
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(CapabilityManager.NullifierAlreadyConsumed.selector, nullifier));
@@ -158,7 +184,27 @@ contract CapabilityManagerTest is Test {
         bytes32 id = manager.grant(RESOURCE, address(nullifierPolicy), address(0), "", 0, 0, 0);
         vm.prank(alice);
         manager.claim(id, "");
-        assertFalse(manager.isNullifierConsumed(bytes32(0)));
+        assertFalse(manager.isNullifierConsumed(address(nullifierPolicy), bytes32(0)));
+    }
+
+    function test_Nullifier_ScopedPerPolicy() public {
+        MockNullifierPolicy otherPolicy = new MockNullifierPolicy();
+        bytes32 nullifier = keccak256("shared-value");
+
+        vm.startPrank(grantor);
+        bytes32 idA = manager.grant(RESOURCE, address(nullifierPolicy), address(0), "", 0, 0, bytes32(uint256(10)));
+        bytes32 idB = manager.grant(RESOURCE, address(otherPolicy), address(0), "", 0, 0, bytes32(uint256(11)));
+        vm.stopPrank();
+
+        // Consuming a nullifier under policy A must not burn it for policy B.
+        vm.prank(alice);
+        manager.claim(idA, abi.encode(nullifier));
+        assertTrue(manager.isNullifierConsumed(address(nullifierPolicy), nullifier));
+        assertFalse(manager.isNullifierConsumed(address(otherPolicy), nullifier));
+
+        vm.prank(bob);
+        manager.claim(idB, abi.encode(nullifier));
+        assertTrue(manager.isValid(idB, bob));
     }
 
     // ---------------------------------------------------------------- fulfill
@@ -172,6 +218,16 @@ contract CapabilityManagerTest is Test {
         vm.expectEmit(true, true, false, true);
         emit ICapabilityManager.CapabilityFulfilled(id, alice, hex"c0ffee");
         manager.fulfill(id, alice, hex"c0ffee");
+    }
+
+    function test_Fulfill_RepeatAllowed() public {
+        bytes32 id = _grantToRecipient(alice, 0, 0);
+        vm.prank(alice);
+        manager.claim(id, "");
+        vm.startPrank(grantor);
+        manager.fulfill(id, alice, hex"c0ffee");
+        manager.fulfill(id, alice, hex"deadbeef"); // key rotation re-delivery
+        vm.stopPrank();
     }
 
     function test_Fulfill_RevertNotIssuer() public {
@@ -255,6 +311,29 @@ contract CapabilityManagerTest is Test {
         // unbounded child under bounded parent is also rejected
         vm.expectRevert(CapabilityManager.ExpiryExceedsParent.selector);
         manager.delegate(parent, address(0), bob, "", 0, 1, 0);
+        vm.stopPrank();
+    }
+
+    function test_Delegate_RevertRevokedAncestor() public {
+        bytes32 parent = _grantAndClaim(alice, 0, 3);
+        vm.prank(grantor);
+        manager.revoke(parent);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(CapabilityManager.CapabilityNotAlive.selector, parent));
+        manager.delegate(parent, address(0), bob, "", 0, 1, 0);
+    }
+
+    function test_Delegate_AppliesGrantValidation() public {
+        NotAPolicy notPolicy = new NotAPolicy();
+        bytes32 parent = _grantAndClaim(alice, 0, 3);
+        vm.startPrank(alice);
+        vm.expectRevert(CapabilityManager.UnconditionedGrant.selector);
+        manager.delegate(parent, address(0), address(0), "", 0, 1, 0);
+        vm.expectRevert(abi.encodeWithSelector(CapabilityManager.InvalidPolicy.selector, address(notPolicy)));
+        manager.delegate(parent, address(notPolicy), address(0), "", 0, 1, 0);
+        vm.warp(1000);
+        vm.expectRevert(CapabilityManager.ExpiryInPast.selector);
+        manager.delegate(parent, address(0), bob, "", 999, 1, 0);
         vm.stopPrank();
     }
 
